@@ -29,7 +29,12 @@ sender | recipient | timestamp | msg_id | nonce (12 B) | ciphertext | tag (16 B)
 2. **Message Parser** -- Reads message structure from client and saves in DB.
 3. **Authentication** -- without it, anyone could fetch anyone's ciphertext or claim a username.
    - First-come username registration; keys can never be overwritten.
-   - Challenge-response login: server sends a random nonce, client proves it holds its private key by signing the randomness which the server verifies with pub key.
+   - Challenge-response login (no signatures, one X25519 keypair per user):
+     - The server has its own X25519 keypair; its public key is hardcoded in the client.
+     - Server sends a random 32-byte challenge.
+     - Client replies `HMAC-SHA256(K_auth, challenge)` where `K_auth = HKDF(X25519(user_priv, server_pub), username)`.
+     - Server computes the same `K_auth` from `server_priv` + the user's stored pubkey and compares (constant-time).
+     - Tradeoff: if the server's private key leaks, an attacker can log in as anyone (fetch ciphertext / metadata), but still cannot read or forge messages.
 4. **Storage** -- SQLite
    - `users(username, pubkey)`
    - `messages(id, sender, recipient, cyphertext, tag)`
