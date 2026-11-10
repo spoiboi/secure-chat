@@ -1,6 +1,10 @@
 /*
  * crypto.c -- implementation of crypto.h using the OpenSSL 3 EVP API.
  * Build: gcc -c crypto.c   (link with -lcrypto)
+ *
+ * Full descriptions of the public functions are in crypto.h. Each function
+ * here has a short "Used by / Does" note; helpers marked INTERNAL are only
+ * called from inside this file.
  */
 #include "crypto.h"
 
@@ -27,6 +31,11 @@
 /* ======================================================================
  * Randomness
  * ====================================================================== */
+
+/* crypto_random
+ *   Used by: SERVER (login challenges); also crypto_encrypt (nonces).
+ *   Does:    Asks OpenSSL for secure random bytes.
+ */
 int crypto_random(uint8_t *buf, size_t len)
 {
     if (buf == NULL || len > INT32_MAX)
@@ -37,6 +46,11 @@ int crypto_random(uint8_t *buf, size_t len)
 /* ======================================================================
  * Key management
  * ====================================================================== */
+
+/* crypto_keypair_generate
+ *   Used by: BOTH (client on `newuser`, server once at setup).
+ *   Does:    Makes a new X25519 private/public key pair.
+ */
 EVP_PKEY *crypto_keypair_generate(void)
 {
     EVP_PKEY *key = NULL;
@@ -51,6 +65,11 @@ EVP_PKEY *crypto_keypair_generate(void)
     return key;
 }
 
+/* crypto_privkey_save
+ *   Used by: BOTH.
+ *   Does:    Writes the private key to a PEM file only the owner can read,
+ *            optionally locked with a passphrase.
+ */
 int crypto_privkey_save(EVP_PKEY *key, const char *path, const char *passphrase)
 {
     if (key == NULL || path == NULL)
@@ -82,6 +101,10 @@ int crypto_privkey_save(EVP_PKEY *key, const char *path, const char *passphrase)
     return ok == 1 ? 0 : -1;
 }
 
+/* crypto_privkey_load
+ *   Used by: BOTH.
+ *   Does:    Reads a private key back from a PEM file.
+ */
 EVP_PKEY *crypto_privkey_load(const char *path, const char *passphrase)
 {
     if (path == NULL)
@@ -96,6 +119,10 @@ EVP_PKEY *crypto_privkey_load(const char *path, const char *passphrase)
     return key;
 }
 
+/* crypto_pubkey_export
+ *   Used by: CLIENT (registration); once on the server key for hardcoding.
+ *   Does:    Copies out the 32-byte public part of a key.
+ */
 int crypto_pubkey_export(EVP_PKEY *key, uint8_t out[CRYPTO_PUBKEY_LEN])
 {
     size_t len = CRYPTO_PUBKEY_LEN;
@@ -106,6 +133,10 @@ int crypto_pubkey_export(EVP_PKEY *key, uint8_t out[CRYPTO_PUBKEY_LEN])
     return 0;
 }
 
+/* crypto_pubkey_import
+ *   Used by: BOTH.
+ *   Does:    Turns 32 public-key bytes back into a usable key object.
+ */
 EVP_PKEY *crypto_pubkey_import(const uint8_t in[CRYPTO_PUBKEY_LEN])
 {
     if (in == NULL)
@@ -113,7 +144,16 @@ EVP_PKEY *crypto_pubkey_import(const uint8_t in[CRYPTO_PUBKEY_LEN])
     return EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, in, CRYPTO_PUBKEY_LEN);
 }
 
-/* Raw X25519 shared secret. Must never be used directly as an AES key. */
+/* ======================================================================
+ * Key derivation (shared by messaging and login)
+ * ====================================================================== */
+
+/* x25519_shared_secret
+ *   Used by: INTERNAL (dh_kdf).
+ *   Does:    The core key exchange: my private key + their public key gives a
+ *            32-byte secret that they can compute too. It is raw material,
+ *            never used directly as a key -- dh_kdf cleans it up first.
+ */
 static int x25519_shared_secret(EVP_PKEY *my_priv, EVP_PKEY *peer_pub,
                                 uint8_t *secret, size_t *secret_len)
 {
@@ -122,18 +162,21 @@ static int x25519_shared_secret(EVP_PKEY *my_priv, EVP_PKEY *peer_pub,
     if (ctx == NULL)
         return -1;
 
-    if (EVP_PKEY_derive_init(ctx) <= 0)
-        goto done;
-    if (EVP_PKEY_derive_set_peer(ctx, peer_pub) <= 0)
-        goto done;
-    if (EVP_PKEY_derive(ctx, secret, secret_len) <= 0)
-        goto done;
-    ret = 0;
-done:
+    if (EVP_PKEY_derive_init(ctx) > 0 &&
+        EVP_PKEY_derive_set_peer(ctx, peer_pub) > 0 &&
+        EVP_PKEY_derive(ctx, secret, secret_len) > 0)
+        ret = 0;
+
     EVP_PKEY_CTX_free(ctx);
     return ret;
 }
 
+/* hkdf_sha256
+ *   Used by: INTERNAL (dh_kdf).
+ *   Does:    Turns raw secret material into a proper key. The "info" bytes
+ *            label what the key is for, so different purposes get different
+ *            keys from the same secret.
+ */
 static int hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
                        const uint8_t *salt, size_t salt_len,
                        const uint8_t *info, size_t info_len,
@@ -142,66 +185,93 @@ static int hkdf_sha256(const uint8_t *ikm, size_t ikm_len,
     int ret = -1;
     EVP_KDF *kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
     EVP_KDF_CTX *kctx = kdf ? EVP_KDF_CTX_new(kdf) : NULL;
-    if (kctx == NULL)
-        goto done;
 
-    OSSL_PARAM params[5], *p = params;
-    *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)"SHA256", 0);
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)ikm, ikm_len);
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)salt, salt_len);
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, (void *)info, info_len);
-    *p = OSSL_PARAM_construct_end();
+    if (kctx != NULL) {
+        OSSL_PARAM params[5], *p = params;
+        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, (char *)"SHA256", 0);
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)ikm, ikm_len);
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)salt, salt_len);
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, (void *)info, info_len);
+        *p = OSSL_PARAM_construct_end();
 
-    if (EVP_KDF_derive(kctx, out, out_len, params) == 1)
-        ret = 0;
-done:
+        if (EVP_KDF_derive(kctx, out, out_len, params) == 1)
+            ret = 0;
+    }
+
     EVP_KDF_CTX_free(kctx);
     EVP_KDF_free(kdf);
     return ret;
 }
 
-/* X25519 + HKDF with info = label \0 name1 [\0 name2].
- * NUL separators are unambiguous because names are C strings.
- * name2 may be NULL (used by login, which only binds one username). */
-static int dh_kdf(EVP_PKEY *my_priv, EVP_PKEY *peer_pub, const char *label,
-                  const char *name1, const char *name2,
-                  uint8_t out_key[CRYPTO_KEY_LEN])
+/* build_hkdf_info
+ *   Used by: INTERNAL (dh_kdf).
+ *   Does:    Builds the HKDF label: label \0 name1 [\0 name2].
+ *            NUL separators are unambiguous because names are C strings.
+ *   Returns: A malloc'd buffer (caller frees) and its length in *info_len,
+ *            or NULL if out of memory. name2 may be NULL.
+ */
+static uint8_t *build_hkdf_info(const char *label, const char *name1,
+                                const char *name2, size_t *info_len)
 {
-    int ret = -1;
-    uint8_t secret[32];
-    size_t secret_len = sizeof(secret);
-    uint8_t *info = NULL;
+    size_t l0 = strlen(label) + 1;              /* label plus its \0 */
+    size_t l1 = strlen(name1);
+    size_t l2 = name2 ? strlen(name2) + 1 : 0;  /* \0 separator plus name2 */
 
-    if (x25519_shared_secret(my_priv, peer_pub, secret, &secret_len) != 0)
-        goto done;
-
-    size_t l0 = strlen(label) + 1, l1 = strlen(name1);
-    size_t l2 = name2 ? strlen(name2) + 1 : 0;  /* +1 for the separator before it */
-    size_t info_len = l0 + l1 + l2;
-
-    info = malloc(info_len);
+    uint8_t *info = malloc(l0 + l1 + l2);
     if (info == NULL)
-        goto done;
+        return NULL;
+
     memcpy(info, label, l0);
     memcpy(info + l0, name1, l1);
     if (name2) {
         info[l0 + l1] = '\0';
         memcpy(info + l0 + l1 + 1, name2, l2 - 1);
     }
-
-    if (hkdf_sha256(secret, secret_len,
-                    (const uint8_t *)HKDF_SALT, strlen(HKDF_SALT),
-                    info, info_len, out_key, CRYPTO_KEY_LEN) != 0)
-        goto done;
-    ret = 0;
-done:
-    crypto_wipe(secret, sizeof(secret));
-    free(info);
-    if (ret != 0)
-        crypto_wipe(out_key, CRYPTO_KEY_LEN);
-    return ret;
+    *info_len = l0 + l1 + l2;
+    return info;
 }
 
+/* dh_kdf
+ *   Used by: INTERNAL (crypto_derive_key for messages, auth_mac for login).
+ *   Does:    Key exchange: X25519 secret, then HKDF
+ *            with a purpose label and username(s) to get the final 32-byte key.
+ *   Returns: 0 on success. On failure returns -1 and zeroes out_key.
+ */
+static int dh_kdf(EVP_PKEY *my_priv, EVP_PKEY *peer_pub, const char *label,
+                  const char *name1, const char *name2,
+                  uint8_t out_key[CRYPTO_KEY_LEN])
+{
+    uint8_t secret[32];
+    size_t secret_len = sizeof(secret);
+    uint8_t *info = NULL;
+    size_t info_len = 0;
+
+    /* Each step runs only if every earlier step succeeded. */
+    int ok = x25519_shared_secret(my_priv, peer_pub, secret, &secret_len) == 0;
+
+    if (ok) {
+        info = build_hkdf_info(label, name1, name2, &info_len);
+        ok = info != NULL;
+    }
+
+    if (ok) {
+        ok = hkdf_sha256(secret, secret_len,
+                         (const uint8_t *)HKDF_SALT, strlen(HKDF_SALT),
+                         info, info_len, out_key, CRYPTO_KEY_LEN) == 0;
+    }
+
+    /* Always clean up, success or not. */
+    crypto_wipe(secret, sizeof(secret));
+    free(info);
+    if (!ok)
+        crypto_wipe(out_key, CRYPTO_KEY_LEN);
+    return ok ? 0 : -1;
+}
+
+/* crypto_derive_key
+ *   Used by: CLIENT.
+ *   Does:    Gets the shared message key for a pair of users.
+ */
 int crypto_derive_key(EVP_PKEY *my_priv, EVP_PKEY *peer_pub,
                       const char *name_a, const char *name_b,
                       uint8_t out_key[CRYPTO_KEY_LEN])
@@ -219,6 +289,11 @@ int crypto_derive_key(EVP_PKEY *my_priv, EVP_PKEY *peer_pub,
  * AES-256-GCM
  * ====================================================================== */
 
+/* crypto_encrypt
+ *   Used by: CLIENT (sending).
+ *   Does:    AES-256-GCM encrypt with a fresh random nonce; outputs
+ *            nonce, ciphertext and tag.
+ */
 int crypto_encrypt(const uint8_t key[CRYPTO_KEY_LEN],
                    const uint8_t *aad, size_t aad_len,
                    const uint8_t *pt, size_t pt_len,
@@ -260,6 +335,11 @@ done:
     return ret;
 }
 
+/* crypto_decrypt
+ *   Used by: CLIENT (`chat history`).
+ *   Does:    AES-256-GCM decrypt; if the tag check fails, wipes the output
+ *            and reports failure.
+ */
 int crypto_decrypt(const uint8_t key[CRYPTO_KEY_LEN],
                    const uint8_t *aad, size_t aad_len,
                    const uint8_t nonce[CRYPTO_NONCE_LEN],
@@ -306,8 +386,13 @@ done:
  * Login challenge-response: X25519 with the server key + HMAC-SHA256
  * ====================================================================== */
 
-/* HMAC-SHA256(K_auth, challenge), where K_auth = dh_kdf(priv, pub, username).
- * Client and server get the same result from opposite halves of the keypairs. */
+/* auth_mac
+ *   Used by: INTERNAL (crypto_auth_response and crypto_auth_verify).
+ *   Does:    Computes HMAC-SHA256(K_auth, challenge) where
+ *            K_auth = dh_kdf(priv, pub, username). The client (user private
+ *            + server public) and the server (server private + user public)
+ *            get the same answer.
+ */
 static int auth_mac(EVP_PKEY *priv, EVP_PKEY *pub, const char *username,
                     const uint8_t challenge[CRYPTO_CHALLENGE_LEN],
                     uint8_t out[CRYPTO_AUTH_LEN])
@@ -316,19 +401,21 @@ static int auth_mac(EVP_PKEY *priv, EVP_PKEY *pub, const char *username,
     uint8_t k_auth[CRYPTO_KEY_LEN];
     size_t out_len = 0;
 
-    if (dh_kdf(priv, pub, HKDF_AUTH_LABEL, username, NULL, k_auth) != 0)
-        goto done;
-    if (EVP_Q_mac(NULL, "HMAC", NULL, "SHA256", NULL,
+    if (dh_kdf(priv, pub, HKDF_AUTH_LABEL, username, NULL, k_auth) == 0 &&
+        EVP_Q_mac(NULL, "HMAC", NULL, "SHA256", NULL,
                   k_auth, sizeof(k_auth), challenge, CRYPTO_CHALLENGE_LEN,
-                  out, CRYPTO_AUTH_LEN, &out_len) == NULL ||
-        out_len != CRYPTO_AUTH_LEN)
-        goto done;
-    ret = 0;
-done:
+                  out, CRYPTO_AUTH_LEN, &out_len) != NULL &&
+        out_len == CRYPTO_AUTH_LEN)
+        ret = 0;
+
     crypto_wipe(k_auth, sizeof(k_auth));
     return ret;
 }
 
+/* crypto_auth_response
+ *   Used by: CLIENT (login).
+ *   Does:    Computes the answer to the server's challenge.
+ */
 int crypto_auth_response(EVP_PKEY *user_priv, EVP_PKEY *server_pub,
                          const char *username,
                          const uint8_t challenge[CRYPTO_CHALLENGE_LEN],
@@ -343,6 +430,11 @@ int crypto_auth_response(EVP_PKEY *user_priv, EVP_PKEY *server_pub,
     return 0;
 }
 
+/* crypto_auth_verify
+ *   Used by: SERVER (login).
+ *   Does:    Computes the expected answer and compares it with the client's
+ *            in constant time (so timing doesn't leak how many bytes matched).
+ */
 int crypto_auth_verify(EVP_PKEY *server_priv, EVP_PKEY *user_pub,
                        const char *username,
                        const uint8_t challenge[CRYPTO_CHALLENGE_LEN],
@@ -354,7 +446,7 @@ int crypto_auth_verify(EVP_PKEY *server_priv, EVP_PKEY *user_pub,
     uint8_t expected[CRYPTO_AUTH_LEN];
     int ret = -1;
     if (auth_mac(server_priv, user_pub, username, challenge, expected) == 0 &&
-        CRYPTO_memcmp(expected, response, CRYPTO_AUTH_LEN) == 0)  /* constant-time */
+        CRYPTO_memcmp(expected, response, CRYPTO_AUTH_LEN) == 0)
         ret = 0;
     crypto_wipe(expected, sizeof(expected));
     return ret;
@@ -364,12 +456,20 @@ int crypto_auth_verify(EVP_PKEY *server_priv, EVP_PKEY *user_pub,
  * Helpers
  * ====================================================================== */
 
+/* crypto_wipe
+ *   Used by: BOTH.
+ *   Does:    Zeroes secret memory in a way the compiler won't optimize away.
+ */
 void crypto_wipe(void *buf, size_t len)
 {
     if (buf && len)
         OPENSSL_cleanse(buf, len);
 }
 
+/* crypto_print_errors
+ *   Used by: BOTH (debugging).
+ *   Does:    Prints OpenSSL's error queue to stderr.
+ */
 void crypto_print_errors(void)
 {
     ERR_print_errors_fp(stderr);
