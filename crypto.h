@@ -8,7 +8,7 @@
  *   Wire record: sender | recipient | timestamp | msg_id | nonce | ciphertext | tag
  *   with sender|recipient|timestamp|msg_id passed in as AAD.
  *
- * Login:
+ * Login functionality:
  *   The server's public key is hardcoded in the client. The server sends a
  *   random challenge; the client returns HMAC(K_auth, challenge) where
  *   K_auth = HKDF(X25519(user_priv, server_pub), username). The server computes
@@ -16,13 +16,6 @@
  *   Only the holder of the user's private key can produce the response.
  *   Login keys and message keys use different HKDF labels, so one can never be
  *   confused for the other.
- *
- * How to read the function comments below:
- *   Used by:  CLIENT, SERVER, or BOTH.
- *   Does:     what the function does, in plain language.
- *   Returns:  what comes back. Unless stated otherwise, 0 means success and
- *             -1 means failure.
- *   Notes:    (optional) details the caller must get right.
  */
 #ifndef SECURE_CHAT_CRYPTO_H
 #define SECURE_CHAT_CRYPTO_H

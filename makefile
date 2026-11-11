@@ -6,8 +6,8 @@ LDLIBS  = -lcrypto
 
 all: crypto.o server client_app
 
-server: sever/server.c
-	$(CC) $(CFLAGS) sever/server.c -o server
+server: server/server.c
+	$(CC) $(CFLAGS) server/server.c -o server_app
 
 client_app: client/client.c
 	$(CC) $(CFLAGS) client/client.c -o client_app
@@ -22,4 +22,4 @@ test: crypto_test
 	./crypto_test
 
 clean:
-	rm -f crypto.o crypto_test test_*.pem server client_app
+	rm -f crypto.o crypto_test test_*.pem server_app client_app

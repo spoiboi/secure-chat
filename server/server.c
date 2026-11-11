@@ -1,19 +1,18 @@
 /*
- * server.c - skeleton chat server (plaintext, in-memory, single-threaded).
- *
- * Protocol: one newline-terminated text line per TCP connection.
- *   "<sender> <recipient> <message...>"  -> stores message, replies "OK"
- *   "recentmessage <recipient>"          -> replies "<sender>: <message>" or "NO MESSAGES"
- *
+ * server.c - skeleton chat server (plaintext, in-memory).
  * Usage: ./server [port]      (default port 5555)
  */
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
+#include <semaphore.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
 #define DEFAULT_PORT  5555
@@ -22,24 +21,30 @@
 #define MAX_MSG       512
 #define MAX_USERS     64
 
-/* Most recent message per recipient. Not persistent: lost when the server exits. */
+/* Most recent message per recipient. Not persistent cause we are adding a database!*/
 struct mailbox {
     int  used;
     char recipient[MAX_NAME];
     char sender[MAX_NAME];
     char message[MAX_MSG];
 };
+/* semaphore is used here as protection since we haven't a DB*/
+struct shared_state {
+    sem_t mailbox_lock;
+    struct mailbox mailboxes[MAX_USERS];
+};
 
-static struct mailbox mailboxes[MAX_USERS];
+static struct shared_state *shared;
 
 static struct mailbox *find_mailbox(const char *recipient, int create)
 {
     struct mailbox *empty = NULL;
     for (int i = 0; i < MAX_USERS; i++) {
-        if (mailboxes[i].used && strcmp(mailboxes[i].recipient, recipient) == 0)
-            return &mailboxes[i];
-        if (!mailboxes[i].used && !empty)
-            empty = &mailboxes[i];
+        if (shared->mailboxes[i].used &&
+            strcmp(shared->mailboxes[i].recipient, recipient) == 0)
+            return &shared->mailboxes[i];
+        if (!shared->mailboxes[i].used && !empty)
+            empty = &shared->mailboxes[i];
     }
     if (create && empty) {
         empty->used = 1;
@@ -114,6 +119,16 @@ int main(int argc, char *argv[])
 {
     int port = argc > 1 ? atoi(argv[1]) : DEFAULT_PORT;
 
+    shared = mmap(NULL, sizeof *shared, PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) { perror("mmap"); return 1; }
+    memset(shared, 0, sizeof *shared);
+    if (sem_init(&shared->mailbox_lock, 1, 1) < 0) {
+        perror("sem_init");
+        munmap(shared, sizeof *shared);
+        return 1;
+    }
+
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { perror("socket"); return 1; }
 
@@ -127,18 +142,46 @@ int main(int argc, char *argv[])
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("bind"); return 1; }
     if (listen(listen_fd, 16) < 0) { perror("listen"); return 1; }
+    signal(SIGCHLD, SIG_IGN);
     printf("server listening on port %d\n", port);
+    fflush(stdout);
 
     for (;;) {
         int client_fd = accept(listen_fd, NULL, NULL);
-        if (client_fd < 0) { perror("accept"); continue; }
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            perror("accept");
+            continue;
+        }
+
+        pid_t child = fork();
+        if (child < 0) {
+            perror("fork");
+            close(client_fd);
+            continue;
+        }
+        if (child > 0) {
+            close(client_fd);
+            continue;
+        }
+
+        close(listen_fd);
 
         char line[MAX_LINE];
-        if (read_line(client_fd, line, sizeof line) > 0)
+        if (read_line(client_fd, line, sizeof line) > 0) {
+            if (sem_wait(&shared->mailbox_lock) < 0) {
+                perror("sem_wait");
+                close(client_fd);
+                _exit(1);
+            }
             handle_line(client_fd, line);
-        else
+            if (sem_post(&shared->mailbox_lock) < 0)
+                perror("sem_post");
+        } else {
             send_str(client_fd, "ERROR bad request\n");
+        }
 
         close(client_fd);
+        _exit(0);
     }
 }
