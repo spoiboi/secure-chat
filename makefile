@@ -4,7 +4,13 @@ LDLIBS  = -lcrypto
 
 .PHONY: all test clean
 
-all: crypto.o
+all: crypto.o server client_app
+
+server: sever/server.c
+	$(CC) $(CFLAGS) sever/server.c -o server
+
+client_app: client/client.c
+	$(CC) $(CFLAGS) client/client.c -o client_app
 
 crypto.o: crypto.c crypto.h
 	$(CC) $(CFLAGS) -c crypto.c -o crypto.o
@@ -16,4 +22,4 @@ test: crypto_test
 	./crypto_test
 
 clean:
-	rm -f crypto.o crypto_test test_*.pem
+	rm -f crypto.o crypto_test test_*.pem server client_app
