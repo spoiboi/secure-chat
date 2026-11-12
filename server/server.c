@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include "crypto.h"
 
 #define DEFAULT_PORT  5555
 #define MAX_LINE      1024
@@ -28,13 +29,42 @@ struct mailbox {
     char sender[MAX_NAME];
     char message[MAX_MSG];
 };
+
+struct user_entry {
+    int used;
+    char username[MAX_NAME];
+    uint8_t pubkey[CRYPTO_PUBKEY_LEN];
+};
+
 /* semaphore is used here as protection since we haven't a DB*/
 struct shared_state {
     sem_t mailbox_lock;
     struct mailbox mailboxes[MAX_USERS];
+    struct user_entry users[MAX_USERS];
 };
 
+static int hex_to_bytes(const char *hex, uint8_t *out, size_t out_len)
+{
+    if (strlen(hex) != out_len * 2) return -1;
+    for (size_t i = 0; i < out_len; i++) {
+        unsigned int byte;
+        if (sscanf(hex + 2 * i, "%2x", &byte) != 1) return -1;
+        out[i] = (uint8_t)byte;
+    }
+    return 0;
+}
+
 static struct shared_state *shared;
+
+static struct user_entry *find_user(const char *username)
+{
+    for (int i = 0; i < MAX_USERS; i++) {
+        if (shared->users[i].used &&
+            strcmp(shared->users[i].username, username) == 0)
+            return &shared->users[i];
+    }
+    return NULL;
+}
 
 static struct mailbox *find_mailbox(const char *recipient, int create)
 {
@@ -80,9 +110,68 @@ static void handle_line(int fd, char *line)
     char *save = NULL;
     char *first = strtok_r(line, " ", &save);
     char *second = strtok_r(NULL, " ", &save);
-
     if (!first || !second) {
         send_str(fd, "ERROR bad request\n");
+        return;
+    }
+    
+    if (strcmp(first, "newuser") == 0) {
+        char *pubkey_hex = strtok_r(NULL, " ", &save);
+        if (!pubkey_hex) {
+            send_str(fd, "ERROR missing public key\n");
+            return;
+        }
+        if (find_user(second) != NULL) {
+            send_str(fd, "ERROR user already exists\n");
+            return;
+        }
+        
+        /* Find an empty user slot */
+        struct user_entry *u = NULL;
+        for (int i = 0; i < MAX_USERS; i++) {
+            if (!shared->users[i].used) {
+                u = &shared->users[i];
+                break;
+            }
+        }
+        if (!u) {
+            send_str(fd, "ERROR user table full\n");
+            return;
+        }
+
+        if (hex_to_bytes(pubkey_hex, u->pubkey, CRYPTO_PUBKEY_LEN) != 0) {
+            send_str(fd, "ERROR invalid public key format\n");
+            return;
+        }
+
+        u->used = 1;
+        snprintf(u->username, MAX_NAME, "%s", second);
+        printf("registered user: %s\n", u->username);
+        send_str(fd, "OK\n");
+        return;
+    }
+
+    if (strcmp(first, "auth") == 0) {
+        char *pubkey_hex = strtok_r(NULL, " ", &save);
+        if (!pubkey_hex) {
+            send_str(fd, "ERROR missing public key\n");
+            return;
+        }
+        struct user_entry *u = find_user(second);
+        if (!u) {
+            send_str(fd, "ERROR unknown user\n");
+            return;
+        }
+
+        uint8_t client_pub[CRYPTO_PUBKEY_LEN];
+        if (hex_to_bytes(pubkey_hex, client_pub, CRYPTO_PUBKEY_LEN) != 0 ||
+            memcmp(client_pub, u->pubkey, CRYPTO_PUBKEY_LEN) != 0) {
+            send_str(fd, "ERROR authentication failed\n");
+            return;
+        }
+
+        printf("authenticated user: %s\n", u->username);
+        send_str(fd, "OK\n");
         return;
     }
 
