@@ -4,12 +4,18 @@ LDLIBS  = -lcrypto
 
 .PHONY: all test clean
 
-all: crypto.o server client_app
+all: crypto.o server_app client_app
 
-server: server/server.c
-	$(CC) $(CFLAGS) server/server.c -o server_app
+server_app: server/server.c crypto.o
+	$(CC) $(CFLAGS) -I. server/server.c crypto.o -o server_app $(LDLIBS)
 
-client_app: client/client.c crypto.o
+# The server's public key is compiled into the client. `keygen` creates
+# server_private.pem if it doesn't exist yet (it never overwrites it) and
+# writes the matching public key to server_pubkey.h.
+server_pubkey.h: | server_app
+	./server_app keygen
+
+client_app: client/client.c crypto.o server_pubkey.h
 	$(CC) $(CFLAGS) -I. client/client.c crypto.o -o client_app $(LDLIBS)
 
 crypto.o: crypto.c crypto.h
@@ -22,4 +28,4 @@ test: crypto_test
 	./crypto_test
 
 clean:
-	rm -f crypto.o crypto_test test_*.pem server_app client_app
+	rm -f crypto.o crypto_test test_*.pem server_app client_app server_pubkey.h

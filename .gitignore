@@ -1,1 +1,3 @@
 /user_*_private.pem
+/server_private.pem
+/server_pubkey.h
