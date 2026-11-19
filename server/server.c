@@ -13,8 +13,9 @@
  *   S: OK | ERROR authentication failed   (crypto_auth_verify)
  * After OK the connection stays open and carries every later command, one
  * reply line per request line, always on behalf of the logged-in user:
- *   send <recipient> <message...>   -> OK | ERROR ...
- *   recentmessage                   -> "<sender>: <message>" | NO MESSAGES
+ *   pubkey <username>               -> PUBKEY <public-key-hex> | ERROR ...
+ *   send <recipient> <record>       -> OK | ERROR ...
+ *   recentmessage                   -> MESSAGE <sender> <record> | NO MESSAGES
  * Without logging in, a connection may only run "newuser <name> <pubkey_hex>".
  */
 
@@ -43,7 +44,7 @@
 #define SERVER_KEY_PATH    "server_private.pem"
 #define SERVER_PUBKEY_PATH "server_pubkey.h"
 
-/* Most recent message per recipient. Not persistent cause we are adding a database!*/
+/* Most recent message per recipient. Not persistent because we are adding a database! */
 struct mailbox {
     int  used;
     char recipient[MAX_NAME];
@@ -202,7 +203,8 @@ static void handle_unauthenticated_line(int fd, char *line)
  * One command from a logged-in user. The sender is always the user who
  * logged in on this connection, so nobody can send as someone else or
  * read someone else's mailbox.
- *   send <recipient> <message...>
+ *   pubkey <username>
+ *   send <recipient> <encrypted-record>
  *   recentmessage
  */
 static void handle_session_line(int fd, const char *username, char *line)
@@ -218,9 +220,23 @@ static void handle_session_line(int fd, const char *username, char *line)
     if (strcmp(cmd, "recentmessage") == 0) {
         struct mailbox *mb = find_mailbox(username, 0);
         if (mb)
-            snprintf(reply, sizeof reply, "%s: %s\n", mb->sender, mb->message);
+            snprintf(reply, sizeof reply, "MESSAGE %s %s\n", mb->sender, mb->message);
         else
             snprintf(reply, sizeof reply, "NO MESSAGES\n");
+        send_str(fd, reply);
+        return;
+    }
+
+    if (strcmp(cmd, "pubkey") == 0) {
+        char *peer = strtok_r(NULL, " ", &save);
+        struct user_entry *u = peer ? find_user(peer) : NULL;
+        if (!u) {
+            send_str(fd, "ERROR unknown user\n");
+            return;
+        }
+        char pubkey_hex[CRYPTO_PUBKEY_LEN * 2 + 1];
+        bytes_to_hex(u->pubkey, sizeof u->pubkey, pubkey_hex);
+        snprintf(reply, sizeof reply, "PUBKEY %s\n", pubkey_hex);
         send_str(fd, reply);
         return;
     }
@@ -235,10 +251,14 @@ static void handle_session_line(int fd, const char *username, char *line)
             send_str(fd, "ERROR unknown recipient\n");
             return;
         }
-        char *message = save;        /* rest of the line after recipient */
-        while (message && *message == ' ') message++;
-        if (!message || *message == '\0') {
+        char *record = save;        /* rest of the line after recipient */
+        while (record && *record == ' ') record++;
+        if (!record || *record == '\0') {
             send_str(fd, "ERROR empty message\n");
+            return;
+        }
+        if (strlen(record) >= MAX_MSG) {
+            send_str(fd, "ERROR message too long\n");
             return;
         }
 
@@ -248,8 +268,8 @@ static void handle_session_line(int fd, const char *username, char *line)
             return;
         }
         snprintf(mb->sender, MAX_NAME, "%s", username);
-        snprintf(mb->message, MAX_MSG, "%s", message);
-        printf("stored: %s -> %s: %s\n", mb->sender, mb->recipient, mb->message);
+        snprintf(mb->message, MAX_MSG, "%s", record);
+        printf("stored encrypted message: %s -> %s\n", mb->sender, mb->recipient);
         send_str(fd, "OK\n");
         return;
     }
@@ -491,7 +511,7 @@ int main(int argc, char *argv[])
             send_str(client_fd, "ERROR bad request\n");
         }
 
-        fflush(stdout);   /* _exit() skips stdio flushing */
+        fflush(stdout);
         close(client_fd);
         _exit(0);
     }

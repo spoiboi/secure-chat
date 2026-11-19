@@ -207,7 +207,8 @@ int create_user(const char *host, int port, const char *username, const char *pa
 
 /* Log in with challenge-response. Returns the connected socket on success
  * (the caller keeps using it and must close it), or -1 on failure. */
-int authenticate(const char *host, int port, const char *username, const char *password)
+int authenticate(const char *host, int port, const char *username, const char *password,
+                 EVP_PKEY **keypair_out)
 {
     if (!valid_username(username)) {
         return -1;
@@ -271,30 +272,151 @@ int authenticate(const char *host, int port, const char *username, const char *p
 
 out:
     /* On success, keep the connection: it carries every later command. */
-    if (ret == 0)
+    if (ret == 0) {
         ret = fd;
-    else if (fd >= 0)
+        *keypair_out = keypair;
+        keypair = NULL;
+    } else if (fd >= 0)
         close(fd);
     crypto_wipe(response, sizeof response);
     EVP_PKEY_free(server_pub);
     EVP_PKEY_free(keypair);
     return ret;
 }
+// ask the server for the public key of the recipient. 
+// to cut down on instructs to server, we could cache these when we recieve them
+static int fetch_public_key(int fd, const char *username,
+                            uint8_t raw[CRYPTO_PUBKEY_LEN])
+{
+    char reply[MAX_LINE];
+    char request[MAX_LINE];
+    int len = snprintf(request, sizeof request, "pubkey %s\n", username);
+    if (len < 0 || (size_t)len >= sizeof request ||
+        send(fd, request, (size_t)len, MSG_NOSIGNAL) < 0)
+        return -1;
+    if (read_line(fd, reply, sizeof reply) <= 0) return -1;
+    if (strncmp(reply, "PUBKEY ", 7) != 0 ||
+        hex_to_bytes(reply + 7, raw, CRYPTO_PUBKEY_LEN) != 0) {
+        fprintf(stderr, "%s\n", reply);
+        return -1;
+    }
+    return 0;
+}
 
 /* Send one command on the logged-in connection and print the reply line.
- * Returns -1 if the connection is gone. */
-static int session_request(int fd, const char *line)
+ * Processes messages before send() ( i.e. encryption)*/
+static int session_request(int fd, const char *username, EVP_PKEY *my_priv,
+                           const char *line)
 {
-    char out[MAX_LINE + 1];
-    int len = snprintf(out, sizeof out, "%s\n", line);
-    if (len < 0 || (size_t)len >= sizeof out) {
-        fprintf(stderr, "Command too long\n");
-        return 0;
-    }
-    if (send(fd, out, len, MSG_NOSIGNAL) < 0) return -1;
+    char command[MAX_LINE];
+    snprintf(command, sizeof command, "%s", line);
+    char *save = NULL; // the rest of the message after the first word
+    char *cmd = strtok_r(command, " ", &save); 
+    if (!cmd) return 0;
 
+    char out[MAX_LINE + 1];
+    if (strcmp(cmd, "send") == 0) {
+        char *recipient = strtok_r(NULL, " ", &save);
+        char *message = save;
+        while (message && *message == ' ') message++;
+        if (!recipient || !message || *message == '\0') {
+            fprintf(stderr, "Usage: send <user> <message>\n");
+            return 0;
+        }
+
+        uint8_t peer_raw[CRYPTO_PUBKEY_LEN]; // peer key bytes
+        if (fetch_public_key(fd, recipient, peer_raw) != 0) return 0;
+        EVP_PKEY *peer_pub = crypto_pubkey_import(peer_raw); // peer key actual
+        uint8_t key[CRYPTO_KEY_LEN] = {0};
+        uint8_t nonce[CRYPTO_NONCE_LEN], tag[CRYPTO_TAG_LEN];
+        uint8_t ciphertext[MAX_LINE];
+        char aad[MAX_USERNAME * 2 + 2];
+        int aad_len = snprintf(aad, sizeof aad, "%s|%s", username, recipient);
+        int message_len = (int)strlen(message);
+        if (!peer_pub || aad_len < 0 || (size_t)aad_len >= sizeof aad ||
+            message_len > (int)sizeof ciphertext ||
+            crypto_derive_key(my_priv, peer_pub, username, recipient, key) != 0 ||
+            crypto_encrypt(key, (uint8_t *)aad, (size_t)aad_len,
+                           (uint8_t *)message, (size_t)message_len,
+                           nonce, ciphertext, tag) != 0) {
+            fprintf(stderr, "Could not encrypt message\n");
+            EVP_PKEY_free(peer_pub);
+            crypto_wipe(key, sizeof key);
+            return 0;
+        }
+        EVP_PKEY_free(peer_pub);
+
+        char nonce_hex[CRYPTO_NONCE_LEN * 2 + 1];
+        char ciphertext_hex[MAX_LINE * 2 + 1];
+        char tag_hex[CRYPTO_TAG_LEN * 2 + 1];
+        bytes_to_hex(nonce, sizeof nonce, nonce_hex);
+        bytes_to_hex(ciphertext, (size_t)message_len, ciphertext_hex);
+        bytes_to_hex(tag, sizeof tag, tag_hex);
+        int len = snprintf(out, sizeof out, "send %s %s:%s:%s\n",
+                           recipient, nonce_hex, ciphertext_hex, tag_hex);
+        crypto_wipe(key, sizeof key);
+        if (len < 0 || (size_t)len >= sizeof out) {
+            fprintf(stderr, "Encrypted message is too long\n");
+            return 0;
+        }
+    } else {
+        int len = snprintf(out, sizeof out, "%s\n", line);
+        if (len < 0 || (size_t)len >= sizeof out) {
+            fprintf(stderr, "Command too long\n");
+            return 0;
+        }
+    }
+
+    if (send(fd, out, strlen(out), MSG_NOSIGNAL) < 0) return -1;
     char reply[MAX_LINE];
     if (read_line(fd, reply, sizeof reply) <= 0) return -1;
+
+    if (strcmp(cmd, "recentmessage") == 0 &&
+        strncmp(reply, "MESSAGE ", 8) == 0) {
+        char *sender = reply + 8;
+        char *record = strchr(sender, ' ');
+        if (!record) { fprintf(stderr, "Malformed message record\n"); return 0; }
+        *record++ = '\0';
+        uint8_t sender_raw[CRYPTO_PUBKEY_LEN], nonce[CRYPTO_NONCE_LEN];
+        uint8_t tag[CRYPTO_TAG_LEN], ciphertext[MAX_LINE], plaintext[MAX_LINE];
+        char *sep1 = strchr(record, ':'), *sep2 = sep1 ? strchr(sep1 + 1, ':') : NULL;
+        if (!sep1 || !sep2 || (size_t)(sep1 - record) != CRYPTO_NONCE_LEN * 2) {
+            fprintf(stderr, "Malformed encrypted message\n");
+            return 0;
+        }
+        *sep1++ = '\0';
+        *sep2++ = '\0';
+        size_t ciphertext_hex_len = strlen(sep1);
+        size_t ciphertext_len = ciphertext_hex_len / 2;
+        if (ciphertext_hex_len > sizeof ciphertext * 2 ||
+            (ciphertext_hex_len % 2) != 0 ||
+            hex_to_bytes(record, nonce, sizeof nonce) != 0 ||
+            hex_to_bytes(sep1, ciphertext, ciphertext_len) != 0 ||
+            hex_to_bytes(sep2, tag, sizeof tag) != 0 ||
+            fetch_public_key(fd, sender, sender_raw) != 0) {
+            fprintf(stderr, "Malformed encrypted message\n");
+            return 0;
+        }
+        EVP_PKEY *sender_pub = crypto_pubkey_import(sender_raw);
+        uint8_t key[CRYPTO_KEY_LEN] = {0};
+        char aad[MAX_USERNAME * 2 + 2];
+        int aad_len = snprintf(aad, sizeof aad, "%s|%s", sender, username);
+        if (!sender_pub || aad_len < 0 || (size_t)aad_len >= sizeof aad ||
+            crypto_derive_key(my_priv, sender_pub, username, sender, key) != 0 ||
+            crypto_decrypt(key, (uint8_t *)aad, (size_t)aad_len, nonce,
+                           ciphertext, ciphertext_len, tag, plaintext) != 0) {
+            fprintf(stderr, "Could not decrypt message\n");
+            crypto_wipe(key, sizeof key);
+            EVP_PKEY_free(sender_pub);
+            return 0;
+        }
+        plaintext[ciphertext_len] = '\0';
+        printf("%s: %s\n", sender, plaintext);
+        crypto_wipe(key, sizeof key);
+        crypto_wipe(plaintext, sizeof plaintext);
+        EVP_PKEY_free(sender_pub);
+        return 0;
+    }
     printf("%s\n", reply);
     return 0;
 }
@@ -315,7 +437,10 @@ int main(int argc, char *argv[])
     choice_input[strcspn(choice_input, "\r\n")] = '\0';
 
     int choice;
-    int session_fd = -1;   /* logged-in connection, used for every command */
+    int session_fd = -1;   // logged-in connection, used for every command 
+    EVP_PKEY *session_key = NULL;
+    char session_username[MAX_USERNAME] = {0};
+    char username[64];
     if (strcmp(choice_input, "1") == 0) {
         choice = 1;
     } else if (strcmp(choice_input, "2") == 0) {
@@ -326,13 +451,14 @@ int main(int argc, char *argv[])
     }
 
     if (choice == 1) {
-        char username[64], passphrase[64];
+        char passphrase[64];
         printf("Enter new username: ");
         if (!fgets(username, sizeof username, stdin)) {
             fprintf(stderr, "Failed to read username.\n");
             return 1;
         }
         username[strcspn(username, "\r\n")] = '\0';
+        //TODO: Maybe hide this...
         printf("Passphrase for local private key: ");
         if (!fgets(passphrase, sizeof passphrase, stdin)) {
             fprintf(stderr, "Failed to read passphrase.\n");
@@ -344,28 +470,30 @@ int main(int argc, char *argv[])
             return 1;
         }
         printf("Registered. Logging in...\n");
-        session_fd = authenticate(host, port, username, passphrase);
+        session_fd = authenticate(host, port, username, passphrase, &session_key);
         if (session_fd < 0) {
             printf("Login failed.\n");
             return 1;
         }
+        memcpy(session_username, username, strlen(username) + 1);
         printf("Authentication successful!\n");
     }
     else if (choice == 2) {
         while (session_fd < 0) {
-            char username[64], password[64];
+            char password[64];
             printf("Username: ");
             if (!fgets(username, sizeof username, stdin)) return 1;
             username[strcspn(username, "\r\n")] = '\0';
             printf("Password: ");
             if (!fgets(password, sizeof password, stdin)) return 1;
             password[strcspn(password, "\r\n")] = '\0';
-            session_fd = authenticate(host, port, username, password);
+            session_fd = authenticate(host, port, username, password, &session_key);
             if (session_fd >= 0)
                 printf("Authentication successful!\n");
             else
                 printf("Authentication failed. Try again.\n");
         }
+        memcpy(session_username, username, strlen(username) + 1);
     }
 
     printf("Commands: send <user> <message> | recentmessage | quit\n");
@@ -375,7 +503,8 @@ int main(int argc, char *argv[])
     while (fgets(line, sizeof line, stdin)) {
         line[strcspn(line, "\r\n")] = '\0';
         if (strcmp(line, "quit") == 0) break;
-        if (line[0] != '\0' && session_request(session_fd, line) != 0) {
+        if (line[0] != '\0' &&
+            session_request(session_fd, session_username, session_key, line) != 0) { // this is where the command is actually sent to server
             printf("Connection to server closed.\n");
             close(session_fd);
             return 1;
@@ -383,6 +512,7 @@ int main(int argc, char *argv[])
         printf("> ");
         fflush(stdout);
     }
+    EVP_PKEY_free(session_key);
     close(session_fd);
     return 0;
 }
