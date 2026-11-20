@@ -1,5 +1,5 @@
 /*
- * server.c - skeleton chat server (plaintext, in-memory).
+ * server.c - chat server with SQLite-backed users and messages.
  * Usage: ./server_app [port]      (default port 5555)
  *        ./server_app keygen      create server_private.pem if missing and
  *                                 write its public key to server_pubkey.h
@@ -24,46 +24,24 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
-#include <semaphore.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include "crypto.h"
+#include <sqlite3.h>
 
 #define DEFAULT_PORT  5555
 #define MAX_LINE      1024
 #define MAX_NAME      32
 #define MAX_MSG       512
-#define MAX_USERS     64
 #define RECV_TIMEOUT_SEC 10    /* before/during login */
 #define SESSION_IDLE_SEC 600   /* logged in: drop the connection after 10 min idle */
 
 #define SERVER_KEY_PATH    "server_private.pem"
 #define SERVER_PUBKEY_PATH "server_pubkey.h"
-
-/* Most recent message per recipient. Not persistent because we are adding a database! */
-struct mailbox {
-    int  used;
-    char recipient[MAX_NAME];
-    char sender[MAX_NAME];
-    char message[MAX_MSG];
-};
-
-struct user_entry {
-    int used;
-    char username[MAX_NAME];
-    uint8_t pubkey[CRYPTO_PUBKEY_LEN];
-};
-
-/* semaphore is used here as protection since we haven't a DB*/
-struct shared_state {
-    sem_t mailbox_lock;
-    struct mailbox mailboxes[MAX_USERS];
-    struct user_entry users[MAX_USERS];
-};
+#define DATABASE_PATH      "secure_chat.db"
 
 static int hex_nibble(char c)
 {
@@ -97,35 +75,254 @@ static void bytes_to_hex(const uint8_t *in, size_t len, char *out)
     out[len * 2] = '\0';
 }
 
-static struct shared_state *shared;
 static EVP_PKEY *server_key;   /* server's long-term X25519 keypair */
 
-static struct user_entry *find_user(const char *username)
+static sqlite3 *open_database(void)
 {
-    for (int i = 0; i < MAX_USERS; i++) {
-        if (shared->users[i].used &&
-            strcmp(shared->users[i].username, username) == 0)
-            return &shared->users[i];
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open(DATABASE_PATH, &db);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not open %s: %s\n", DATABASE_PATH,
+                db ? sqlite3_errmsg(db) : "SQLite initialization failed");
+        if (db)
+            sqlite3_close(db);
+        return NULL;
     }
-    return NULL;
+
+    rc = sqlite3_busy_timeout(db, 5000);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not configure %s: %s\n",
+                DATABASE_PATH, sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return NULL;
+    }
+
+    rc = sqlite3_exec(db, "PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not configure %s: %s\n",
+                DATABASE_PATH, sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return NULL;
+    }
+    return db;
 }
 
-static struct mailbox *find_mailbox(const char *recipient, int create)
+/* Returns 1 if found, 0 if absent, or -1 on a database error. */
+static int lookup_user(sqlite3 *db, const char *username, uint8_t *pubkey)
 {
-    struct mailbox *empty = NULL;
-    for (int i = 0; i < MAX_USERS; i++) {
-        if (shared->mailboxes[i].used &&
-            strcmp(shared->mailboxes[i].recipient, recipient) == 0)
-            return &shared->mailboxes[i];
-        if (!shared->mailboxes[i].used && !empty)
-            empty = &shared->mailboxes[i];
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db, "SELECT public_key FROM users WHERE username = ?;", -1,
+        &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not prepare user lookup: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
     }
-    if (create && empty) {
-        empty->used = 1;
-        snprintf(empty->recipient, MAX_NAME, "%s", recipient);
-        return empty;
+
+    rc = sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not bind user lookup: %s\n",
+                sqlite3_errmsg(db));
+        if (sqlite3_finalize(stmt) != SQLITE_OK)
+            fprintf(stderr, "could not finish user lookup: %s\n",
+                    sqlite3_errmsg(db));
+        return -1;
     }
-    return NULL;
+
+    int found = 0;
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        found = 1;
+        if (pubkey) {
+            const void *stored_pubkey = sqlite3_column_blob(stmt, 0);
+            int stored_len = sqlite3_column_bytes(stmt, 0);
+            if (!stored_pubkey || stored_len != CRYPTO_PUBKEY_LEN) {
+                fprintf(stderr, "invalid public key stored for user %s\n",
+                        username);
+                found = -1;
+            } else {
+                memcpy(pubkey, stored_pubkey, CRYPTO_PUBKEY_LEN);
+            }
+        }
+    } else if (rc != SQLITE_DONE) {
+        fprintf(stderr, "could not read user lookup: %s\n",
+                sqlite3_errmsg(db));
+        found = -1;
+    }
+
+    rc = sqlite3_finalize(stmt);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not finish user lookup: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+    return found;
+}
+
+/* Returns 1 if inserted, 0 for an existing username, or -1 on error. */
+static int insert_user(sqlite3 *db, const char *username,
+                       const uint8_t *pubkey)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db, "INSERT INTO users (username, public_key) VALUES (?, ?);", -1,
+        &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not prepare user registration: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+
+    rc = sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_bind_blob(stmt, 2, pubkey, CRYPTO_PUBKEY_LEN,
+                               SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not bind user registration: %s\n",
+                sqlite3_errmsg(db));
+        if (sqlite3_finalize(stmt) != SQLITE_OK)
+            fprintf(stderr, "could not finish user registration: %s\n",
+                    sqlite3_errmsg(db));
+        return -1;
+    }
+
+    rc = sqlite3_step(stmt);
+    int step_rc = rc;
+    int result;
+    if (rc == SQLITE_DONE) {
+        result = 1;
+    } else if ((rc & 0xff) == SQLITE_CONSTRAINT) {
+        int extended_rc = sqlite3_extended_errcode(db);
+        if (extended_rc == SQLITE_CONSTRAINT_PRIMARYKEY ||
+            extended_rc == SQLITE_CONSTRAINT_UNIQUE) {
+            result = 0;
+        } else {
+            fprintf(stderr, "could not register user: %s\n",
+                    sqlite3_errmsg(db));
+            result = -1;
+        }
+    } else {
+        fprintf(stderr, "could not register user: %s\n",
+                sqlite3_errmsg(db));
+        result = -1;
+    }
+
+    rc = sqlite3_finalize(stmt);
+    if (step_rc == SQLITE_DONE && rc != SQLITE_OK) {
+        fprintf(stderr, "could not finish user registration: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+    return result;
+}
+
+static int insert_message(sqlite3 *db, const char *sender,
+                          const char *recipient, const char *record)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db, "INSERT INTO messages (sender, recipient, encrypted_record)"
+            " VALUES (?, ?, ?);",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not prepare message insert: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+
+    rc = sqlite3_bind_text(stmt, 1, sender, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_bind_text(stmt, 2, recipient, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_bind_text(stmt, 3, record, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not bind message insert: %s\n",
+                sqlite3_errmsg(db));
+        if (sqlite3_finalize(stmt) != SQLITE_OK)
+            fprintf(stderr, "could not finish message insert: %s\n",
+                    sqlite3_errmsg(db));
+        return -1;
+    }
+
+    rc = sqlite3_step(stmt);
+    int step_rc = rc;
+    if (rc != SQLITE_DONE)
+        fprintf(stderr, "could not store message: %s\n",
+                sqlite3_errmsg(db));
+
+    rc = sqlite3_finalize(stmt);
+    if (step_rc == SQLITE_DONE && rc != SQLITE_OK) {
+        fprintf(stderr, "could not finish message insert: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+    return step_rc == SQLITE_DONE ? 0 : -1;
+}
+
+/* Returns 1 if found, 0 if absent, or -1 on a database error. */
+static int load_recent_message(sqlite3 *db, const char *recipient,
+                               char sender[MAX_NAME], char record[MAX_MSG])
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db,
+        "SELECT sender, encrypted_record FROM messages"
+        " WHERE recipient = ? ORDER BY sent_at DESC, id DESC LIMIT 1;",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not prepare message lookup: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+
+    rc = sqlite3_bind_text(stmt, 1, recipient, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not bind message lookup: %s\n",
+                sqlite3_errmsg(db));
+        if (sqlite3_finalize(stmt) != SQLITE_OK)
+            fprintf(stderr, "could not finish message lookup: %s\n",
+                    sqlite3_errmsg(db));
+        return -1;
+    }
+
+    int result;
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        const unsigned char *stored_sender = sqlite3_column_text(stmt, 0);
+        const unsigned char *stored_record = sqlite3_column_text(stmt, 1);
+        int sender_len = sqlite3_column_bytes(stmt, 0);
+        int record_len = sqlite3_column_bytes(stmt, 1);
+        if (!stored_sender || !stored_record ||
+            sender_len <= 0 || sender_len >= MAX_NAME ||
+            record_len <= 0 || record_len >= MAX_MSG) {
+            fprintf(stderr, "invalid message record stored for %s\n",
+                    recipient);
+            result = -1;
+        } else {
+            memcpy(sender, stored_sender, (size_t)sender_len);
+            sender[sender_len] = '\0';
+            memcpy(record, stored_record, (size_t)record_len);
+            record[record_len] = '\0';
+            result = 1;
+        }
+    } else if (rc == SQLITE_DONE) {
+        result = 0;
+    } else {
+        fprintf(stderr, "could not read recent message: %s\n",
+                sqlite3_errmsg(db));
+        result = -1;
+    }
+
+    int step_rc = rc;
+    rc = sqlite3_finalize(stmt);
+    if ((step_rc == SQLITE_ROW || step_rc == SQLITE_DONE) &&
+        rc != SQLITE_OK) {
+        fprintf(stderr, "could not finish message lookup: %s\n",
+                sqlite3_errmsg(db));
+        return -1;
+    }
+    return result;
 }
 
 /* Read up to '\n' (or EOF). Returns length, or -1 on error. */
@@ -150,7 +347,7 @@ static void send_str(int fd, const char *s)
 }
 
 /* Before login, the only command allowed is registration. */
-static void handle_unauthenticated_line(int fd, char *line)
+static void handle_unauthenticated_line(sqlite3 *db, int fd, char *line)
 {
     char *save = NULL;
     char *first = strtok_r(line, " ", &save);
@@ -166,33 +363,26 @@ static void handle_unauthenticated_line(int fd, char *line)
             send_str(fd, "ERROR missing public key\n");
             return;
         }
-        if (find_user(second) != NULL) {
-            send_str(fd, "ERROR user already exists\n");
-            return;
-        }
-        
-        /* Find an empty user slot */
-        struct user_entry *u = NULL;
-        for (int i = 0; i < MAX_USERS; i++) {
-            if (!shared->users[i].used) {
-                u = &shared->users[i];
-                break;
-            }
-        }
-        if (!u) {
-            send_str(fd, "ERROR user table full\n");
+        if (strlen(second) >= MAX_NAME) {
+            send_str(fd, "ERROR username too long\n");
             return;
         }
 
-        if (hex_to_bytes(pubkey_hex, u->pubkey, CRYPTO_PUBKEY_LEN) != 0) {
+        uint8_t pubkey[CRYPTO_PUBKEY_LEN];
+        if (hex_to_bytes(pubkey_hex, pubkey, sizeof pubkey) != 0) {
             send_str(fd, "ERROR invalid public key format\n");
             return;
         }
 
-        u->used = 1;
-        snprintf(u->username, MAX_NAME, "%s", second);
-        printf("registered user: %s\n", u->username);
-        send_str(fd, "OK\n");
+        int result = insert_user(db, second, pubkey);
+        if (result == 1) {
+            printf("registered user: %s\n", second);
+            send_str(fd, "OK\n");
+        } else if (result == 0) {
+            send_str(fd, "ERROR user already exists\n");
+        } else {
+            send_str(fd, "ERROR server error\n");
+        }
         return;
     }
 
@@ -202,12 +392,13 @@ static void handle_unauthenticated_line(int fd, char *line)
 /*
  * One command from a logged-in user. The sender is always the user who
  * logged in on this connection, so nobody can send as someone else or
- * read someone else's mailbox.
+ * read someone else's messages.
  *   pubkey <username>
  *   send <recipient> <encrypted-record>
  *   recentmessage
  */
-static void handle_session_line(int fd, const char *username, char *line)
+static void handle_session_line(sqlite3 *db, int fd, const char *username,
+                                char *line)
 {
     char reply[MAX_LINE];
     char *save = NULL;
@@ -218,24 +409,35 @@ static void handle_session_line(int fd, const char *username, char *line)
     }
 
     if (strcmp(cmd, "recentmessage") == 0) {
-        struct mailbox *mb = find_mailbox(username, 0);
-        if (mb)
-            snprintf(reply, sizeof reply, "MESSAGE %s %s\n", mb->sender, mb->message);
-        else
+        char sender[MAX_NAME];
+        char record[MAX_MSG];
+        int found = load_recent_message(db, username, sender, record);
+        if (found < 0) {
+            send_str(fd, "ERROR server error\n");
+        } else if (found == 0) {
             snprintf(reply, sizeof reply, "NO MESSAGES\n");
-        send_str(fd, reply);
+            send_str(fd, reply);
+        } else {
+            snprintf(reply, sizeof reply, "MESSAGE %s %s\n", sender, record);
+            send_str(fd, reply);
+        }
         return;
     }
 
     if (strcmp(cmd, "pubkey") == 0) {
         char *peer = strtok_r(NULL, " ", &save);
-        struct user_entry *u = peer ? find_user(peer) : NULL;
-        if (!u) {
+        uint8_t peer_pubkey[CRYPTO_PUBKEY_LEN];
+        int found = peer ? lookup_user(db, peer, peer_pubkey) : 0;
+        if (found == 0) {
             send_str(fd, "ERROR unknown user\n");
             return;
         }
+        if (found < 0) {
+            send_str(fd, "ERROR server error\n");
+            return;
+        }
         char pubkey_hex[CRYPTO_PUBKEY_LEN * 2 + 1];
-        bytes_to_hex(u->pubkey, sizeof u->pubkey, pubkey_hex);
+        bytes_to_hex(peer_pubkey, sizeof peer_pubkey, pubkey_hex);
         snprintf(reply, sizeof reply, "PUBKEY %s\n", pubkey_hex);
         send_str(fd, reply);
         return;
@@ -247,8 +449,13 @@ static void handle_session_line(int fd, const char *username, char *line)
             send_str(fd, "ERROR missing recipient\n");
             return;
         }
-        if (!find_user(recipient)) {
+        int found = lookup_user(db, recipient, NULL);
+        if (found == 0) {
             send_str(fd, "ERROR unknown recipient\n");
+            return;
+        }
+        if (found < 0) {
+            send_str(fd, "ERROR server error\n");
             return;
         }
         char *record = save;        /* rest of the line after recipient */
@@ -262,14 +469,11 @@ static void handle_session_line(int fd, const char *username, char *line)
             return;
         }
 
-        struct mailbox *mb = find_mailbox(recipient, 1);
-        if (!mb) {
-            send_str(fd, "ERROR server full\n");
+        if (insert_message(db, username, recipient, record) != 0) {
+            send_str(fd, "ERROR server error\n");
             return;
         }
-        snprintf(mb->sender, MAX_NAME, "%s", username);
-        snprintf(mb->message, MAX_MSG, "%s", record);
-        printf("stored encrypted message: %s -> %s\n", mb->sender, mb->recipient);
+        printf("stored encrypted message: %s -> %s\n", username, recipient);
         send_str(fd, "OK\n");
         return;
     }
@@ -278,7 +482,7 @@ static void handle_session_line(int fd, const char *username, char *line)
 }
 
 /* Serve commands for a logged-in user until they disconnect or go idle. */
-static void run_session(int fd, const char *username)
+static void run_session(sqlite3 *db, int fd, const char *username)
 {
     struct timeval tv = { .tv_sec = SESSION_IDLE_SEC, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -286,45 +490,29 @@ static void run_session(int fd, const char *username)
     char line[MAX_LINE];
     /* The client never sends empty lines, so 0 means it disconnected. */
     while (read_line(fd, line, sizeof line) > 0) {
-        if (sem_wait(&shared->mailbox_lock) < 0) {
-            perror("sem_wait");
-            send_str(fd, "ERROR server error\n");
-            break;
-        }
-        handle_session_line(fd, username, line);
-        if (sem_post(&shared->mailbox_lock) < 0)
-            perror("sem_post");
+        handle_session_line(db, fd, username, line);
         fflush(stdout);
     }
     printf("session ended: %s\n", username);
 }
 
 /*
- * Challenge-response login. The shared-state lock is held only while the
- * user's public key is copied out, not while waiting on the client.
+ * Challenge-response login. The user's public key is copied out before
+ * waiting on the client.
  * Returns 0 if the user proved who they are, -1 otherwise.
  */
-static int handle_auth(int fd, const char *username)
+static int handle_auth(sqlite3 *db, int fd, const char *username)
 {
     uint8_t user_pub_raw[CRYPTO_PUBKEY_LEN];
-    int found = 0;
     int ret = -1;
 
-    if (sem_wait(&shared->mailbox_lock) < 0) {
-        perror("sem_wait");
-        send_str(fd, "ERROR server error\n");
+    int found = lookup_user(db, username, user_pub_raw);
+    if (found == 0) {
+        send_str(fd, "ERROR unknown user\n");
         return -1;
     }
-    struct user_entry *u = find_user(username);
-    if (u) {
-        memcpy(user_pub_raw, u->pubkey, sizeof user_pub_raw);
-        found = 1;
-    }
-    if (sem_post(&shared->mailbox_lock) < 0)
-        perror("sem_post");
-
-    if (!found) {
-        send_str(fd, "ERROR unknown user\n");
+    if (found < 0) {
+        send_str(fd, "ERROR server error\n");
         return -1;
     }
 
@@ -414,6 +602,54 @@ static EVP_PKEY *load_server_key(int create)
     return key;
 }
 
+/* Create the persistent schema before forking connection handlers. */
+static int initialize_database(void)
+{
+    static const char *schema =
+        "PRAGMA journal_mode = WAL;"
+        "CREATE TABLE IF NOT EXISTS users ("
+        " username TEXT PRIMARY KEY,"
+        " public_key BLOB NOT NULL,"
+        " created_at INTEGER NOT NULL"
+        "  DEFAULT (CAST(strftime('%s','now') AS INTEGER))"
+        ");"
+        "CREATE TABLE IF NOT EXISTS messages ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " sender TEXT NOT NULL REFERENCES users(username),"
+        " recipient TEXT NOT NULL REFERENCES users(username),"
+        " encrypted_record TEXT NOT NULL,"
+        " sent_at INTEGER NOT NULL"
+        "  DEFAULT (CAST(strftime('%s','now') AS INTEGER))"
+        ");"
+        "CREATE INDEX IF NOT EXISTS messages_sender_sent_at_idx"
+        " ON messages(sender, sent_at DESC, id DESC);"
+        "CREATE INDEX IF NOT EXISTS messages_recipient_sent_at_idx"
+        " ON messages(recipient, sent_at DESC, id DESC);";
+    sqlite3 *db = open_database();
+    if (!db)
+        return -1;
+    char *error_message = NULL;
+
+    int rc = sqlite3_exec(db, schema, NULL, NULL, &error_message);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not initialize %s: %s\n", DATABASE_PATH,
+                error_message ? error_message : sqlite3_errmsg(db));
+        sqlite3_free(error_message);
+        if (sqlite3_close(db) != SQLITE_OK)
+            fprintf(stderr, "could not close %s after initialization failure\n",
+                    DATABASE_PATH);
+        return -1;
+    }
+
+    rc = sqlite3_close(db);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not close %s: SQLite error %d\n",
+                DATABASE_PATH, rc);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1 && strcmp(argv[1], "keygen") == 0) {
@@ -429,13 +665,8 @@ int main(int argc, char *argv[])
     server_key = load_server_key(0);
     if (!server_key) return 1;
 
-    shared = mmap(NULL, sizeof *shared, PROT_READ | PROT_WRITE,
-                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (shared == MAP_FAILED) { perror("mmap"); return 1; }
-    memset(shared, 0, sizeof *shared);
-    if (sem_init(&shared->mailbox_lock, 1, 1) < 0) {
-        perror("sem_init");
-        munmap(shared, sizeof *shared);
+    if (initialize_database() != 0) {
+        EVP_PKEY_free(server_key);
         return 1;
     }
 
@@ -481,37 +712,45 @@ int main(int argc, char *argv[])
         struct timeval tv = { .tv_sec = RECV_TIMEOUT_SEC, .tv_usec = 0 };
         setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 
+        sqlite3 *db = open_database();
+        if (!db) {
+            send_str(client_fd, "ERROR server error\n");
+            close(client_fd);
+            _exit(1);
+        }
+
         char line[MAX_LINE];
         if (read_line(client_fd, line, sizeof line) > 0) {
             if (strncmp(line, "auth ", 5) == 0) {
                 char *save = NULL;
                 char *token = strtok_r(line + 5, " ", &save);
                 if (token) {
-                    char username[MAX_NAME];
-                    snprintf(username, sizeof username, "%s", token);
-                    /* Stay on this connection for every command after login. */
-                    if (handle_auth(client_fd, username) == 0)
-                        run_session(client_fd, username);
+                    if (strlen(token) >= MAX_NAME) {
+                        send_str(client_fd, "ERROR invalid username\n");
+                    } else {
+                        char username[MAX_NAME];
+                        snprintf(username, sizeof username, "%s", token);
+                        /* Stay on this connection for every command after login. */
+                        if (handle_auth(db, client_fd, username) == 0)
+                            run_session(db, client_fd, username);
+                    }
                 } else {
                     send_str(client_fd, "ERROR bad request\n");
                 }
                 fflush(stdout);
+                if (sqlite3_close(db) != SQLITE_OK)
+                    fprintf(stderr, "could not close database connection\n");
                 close(client_fd);
                 _exit(0);
             }
-            if (sem_wait(&shared->mailbox_lock) < 0) {
-                perror("sem_wait");
-                close(client_fd);
-                _exit(1);
-            }
-            handle_unauthenticated_line(client_fd, line);
-            if (sem_post(&shared->mailbox_lock) < 0)
-                perror("sem_post");
+            handle_unauthenticated_line(db, client_fd, line);
         } else {
             send_str(client_fd, "ERROR bad request\n");
         }
 
         fflush(stdout);
+        if (sqlite3_close(db) != SQLITE_OK)
+            fprintf(stderr, "could not close database connection\n");
         close(client_fd);
         _exit(0);
     }

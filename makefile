@@ -1,13 +1,14 @@
 CC      = gcc
 CFLAGS  = -Wall -Wextra -O2
 LDLIBS  = -lcrypto
+SERVER_LDLIBS = $(LDLIBS) -lsqlite3
 
 .PHONY: all test clean
 
 all: crypto.o server_app client_app
 
 server_app: server/server.c crypto.o
-	$(CC) $(CFLAGS) -I. server/server.c crypto.o -o server_app $(LDLIBS)
+	$(CC) $(CFLAGS) -I. server/server.c crypto.o -o server_app $(SERVER_LDLIBS)
 
 # The server's public key is compiled into the client. `keygen` creates
 # server_private.pem if it doesn't exist yet (it never overwrites it) and
