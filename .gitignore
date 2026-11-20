@@ -1,3 +1,9 @@
 /user_*_private.pem
 /server_private.pem
 /server_pubkey.h
+/client_app
+/server_app
+/crypto.o
+/secure_chat.db
+/secure_chat.db-wal
+/secure_chat.db-shm

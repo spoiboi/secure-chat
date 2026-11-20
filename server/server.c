@@ -36,6 +36,7 @@
 #define MAX_LINE      1024
 #define MAX_NAME      32
 #define MAX_MSG       512
+#define MAX_HISTORY   100
 #define RECV_TIMEOUT_SEC 10    /* before/during login */
 #define SESSION_IDLE_SEC 600   /* logged in: drop the connection after 10 min idle */
 
@@ -76,6 +77,8 @@ static void bytes_to_hex(const uint8_t *in, size_t len, char *out)
 }
 
 static EVP_PKEY *server_key;   /* server's long-term X25519 keypair */
+
+static void send_str(int fd, const char *s);
 
 static sqlite3 *open_database(void)
 {
@@ -267,7 +270,7 @@ static int load_recent_message(sqlite3 *db, const char *recipient,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(
         db,
-        "SELECT sender, encrypted_record FROM messages"
+        "SELECT id, sender, encrypted_record FROM messages"
         " WHERE recipient = ? ORDER BY sent_at DESC, id DESC LIMIT 1;",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -289,10 +292,11 @@ static int load_recent_message(sqlite3 *db, const char *recipient,
     int result;
     rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
-        const unsigned char *stored_sender = sqlite3_column_text(stmt, 0);
-        const unsigned char *stored_record = sqlite3_column_text(stmt, 1);
-        int sender_len = sqlite3_column_bytes(stmt, 0);
-        int record_len = sqlite3_column_bytes(stmt, 1);
+        sqlite3_int64 message_id = sqlite3_column_int64(stmt, 0);
+        const unsigned char *stored_sender = sqlite3_column_text(stmt, 1);
+        const unsigned char *stored_record = sqlite3_column_text(stmt, 2);
+        int sender_len = sqlite3_column_bytes(stmt, 1);
+        int record_len = sqlite3_column_bytes(stmt, 2);
         if (!stored_sender || !stored_record ||
             sender_len <= 0 || sender_len >= MAX_NAME ||
             record_len <= 0 || record_len >= MAX_MSG) {
@@ -304,7 +308,25 @@ static int load_recent_message(sqlite3 *db, const char *recipient,
             sender[sender_len] = '\0';
             memcpy(record, stored_record, (size_t)record_len);
             record[record_len] = '\0';
-            result = 1;
+
+            sqlite3_stmt *update = NULL;
+            rc = sqlite3_prepare_v2(
+                db, "UPDATE messages SET read = 1 WHERE id = ?;", -1,
+                &update, NULL);
+            if (rc == SQLITE_OK) {
+                rc = sqlite3_bind_int64(update, 1, message_id);
+                if (rc == SQLITE_OK)
+                    rc = sqlite3_step(update);
+                if (rc != SQLITE_DONE)
+                    fprintf(stderr, "could not mark message as read: %s\n",
+                            sqlite3_errmsg(db));
+            } else {
+                fprintf(stderr, "could not prepare read update: %s\n",
+                        sqlite3_errmsg(db));
+            }
+            if (update)
+                sqlite3_finalize(update);
+            result = rc == SQLITE_DONE ? 1 : -1;
         }
     } else if (rc == SQLITE_DONE) {
         result = 0;
@@ -323,6 +345,162 @@ static int load_recent_message(sqlite3 *db, const char *recipient,
         return -1;
     }
     return result;
+}
+
+static int mark_message_read(sqlite3 *db, sqlite3_int64 message_id)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db, "UPDATE messages SET read = 1 WHERE id = ?;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return -1;
+    rc = sqlite3_bind_int64(stmt, 1, message_id);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_step(stmt);
+    int step_ok = rc == SQLITE_DONE;
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        step_ok = 0;
+    return step_ok ? 0 : -1;
+}
+
+static int send_unread_messages(sqlite3 *db, int fd, const char *recipient)
+{
+    sqlite3_stmt *count_stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db, "SELECT COUNT(*) FROM messages WHERE recipient = ? AND read = 0;",
+        -1, &count_stmt, NULL);
+    if (rc != SQLITE_OK)
+        return -1;
+    rc = sqlite3_bind_text(count_stmt, 1, recipient, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(count_stmt);
+        return -1;
+    }
+    rc = sqlite3_step(count_stmt);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(count_stmt);
+        return -1;
+    }
+    int count = sqlite3_column_int(count_stmt, 0);
+    sqlite3_finalize(count_stmt);
+
+    char header[MAX_LINE];
+    snprintf(header, sizeof header, "MESSAGES %d\n", count);
+    send_str(fd, header);
+    if (count == 0)
+        return 0;
+
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(
+        db,
+        "SELECT id, sender, encrypted_record FROM messages"
+        " WHERE recipient = ? AND read = 0"
+        " ORDER BY sent_at ASC, id ASC;",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return -1;
+    rc = sqlite3_bind_text(stmt, 1, recipient, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        sqlite3_int64 message_id = sqlite3_column_int64(stmt, 0);
+        const unsigned char *sender = sqlite3_column_text(stmt, 1);
+        const unsigned char *record = sqlite3_column_text(stmt, 2);
+        if (!sender || !record)
+            continue;
+        snprintf(header, sizeof header, "MESSAGE %s %s\n", sender, record);
+        send_str(fd, header);
+        if (mark_message_read(db, message_id) != 0) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+    return sqlite3_finalize(stmt) == SQLITE_OK ? 0 : -1;
+}
+
+static int send_last_messages(sqlite3 *db, int fd, const char *recipient,
+                              int limit)
+{
+    typedef struct {
+        sqlite3_int64 id;
+        char sender[MAX_NAME];
+        char record[MAX_MSG];
+    } message_row;
+
+    message_row rows[MAX_HISTORY];
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db,
+        "SELECT id, sender, encrypted_record FROM messages"
+        " WHERE recipient = ? ORDER BY sent_at DESC, id DESC LIMIT ?;",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return -1;
+    rc = sqlite3_bind_text(stmt, 1, recipient, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_bind_int(stmt, 2, limit);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+
+    int count = 0;
+    while (count < MAX_HISTORY && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const unsigned char *sender = sqlite3_column_text(stmt, 1);
+        const unsigned char *record = sqlite3_column_text(stmt, 2);
+        int sender_len = sqlite3_column_bytes(stmt, 1);
+        int record_len = sqlite3_column_bytes(stmt, 2);
+        if (!sender || !record ||
+            sender_len <= 0 || sender_len >= MAX_NAME ||
+            record_len <= 0 || record_len >= MAX_MSG) {
+            sqlite3_finalize(stmt);
+            return -1;
+        }
+        rows[count].id = sqlite3_column_int64(stmt, 0);
+        memcpy(rows[count].sender, sender, (size_t)sender_len);
+        rows[count].sender[sender_len] = '\0';
+        memcpy(rows[count].record, record, (size_t)record_len);
+        rows[count].record[record_len] = '\0';
+        count++;
+    }
+    if (rc != SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        return -1;
+
+    char header[MAX_LINE];
+    snprintf(header, sizeof header, "MESSAGES %d\n", count);
+    send_str(fd, header);
+    for (int i = count - 1; i >= 0; i--) {
+        snprintf(header, sizeof header, "MESSAGE %s %s\n",
+                 rows[i].sender, rows[i].record);
+        send_str(fd, header);
+
+        sqlite3_stmt *read_stmt = NULL;
+        rc = sqlite3_prepare_v2(
+            db, "SELECT read FROM messages WHERE id = ?;", -1,
+            &read_stmt, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_bind_int64(read_stmt, 1, rows[i].id);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_step(read_stmt);
+        int unread = rc == SQLITE_ROW &&
+                     sqlite3_column_int(read_stmt, 0) == 0;
+        if (read_stmt)
+            sqlite3_finalize(read_stmt);
+        if (unread && mark_message_read(db, rows[i].id) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 /* Read up to '\n' (or EOF). Returns length, or -1 on error. */
@@ -396,6 +574,8 @@ static void handle_unauthenticated_line(sqlite3 *db, int fd, char *line)
  *   pubkey <username>
  *   send <recipient> <encrypted-record>
  *   recentmessage
+ *   unreadmessages
+ *   lastmessages <n>
  */
 static void handle_session_line(sqlite3 *db, int fd, const char *username,
                                 char *line)
@@ -423,7 +603,30 @@ static void handle_session_line(sqlite3 *db, int fd, const char *username,
         }
         return;
     }
-
+    if (strcmp(cmd, "unreadmessages") == 0) {
+        if (send_unread_messages(db, fd, username) != 0)
+            send_str(fd, "ERROR server error\n");
+        return;
+    }
+    if (strcmp(cmd, "lastmessages") == 0) {
+        char *count_text = strtok_r(NULL, " ", &save);
+        if (!count_text) {
+            send_str(fd, "ERROR missing message count\n");
+            return;
+        }
+        char *count_end = NULL;
+        long count = strtol(count_text, &count_end, 10);
+        if (count_text[0] == '\0' || *count_end != '\0' ||
+            count < 1 || count > MAX_HISTORY) {
+            snprintf(reply, sizeof reply,
+                     "ERROR message count must be 1-%d\n", MAX_HISTORY);
+            send_str(fd, reply);
+            return;
+        }
+        if (send_last_messages(db, fd, username, (int)count) != 0)
+            send_str(fd, "ERROR server error\n");
+        return;
+    }
     if (strcmp(cmd, "pubkey") == 0) {
         char *peer = strtok_r(NULL, " ", &save);
         uint8_t peer_pubkey[CRYPTO_PUBKEY_LEN];
@@ -603,6 +806,43 @@ static EVP_PKEY *load_server_key(int create)
 }
 
 /* Create the persistent schema before forking connection handlers. */
+static int ensure_messages_read_column(sqlite3 *db)
+{
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "PRAGMA table_info(messages);", -1,
+                                &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return -1;
+
+    int found = 0;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(stmt, 1);
+        if (name && strcmp((const char *)name, "read") == 0) {
+            found = 1;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+        return -1;
+    if (found)
+        return 0;
+
+    char *error_message = NULL;
+    rc = sqlite3_exec(
+        db,
+        "ALTER TABLE messages ADD COLUMN read INTEGER NOT NULL DEFAULT 0"
+        " CHECK (read IN (0, 1));",
+        NULL, NULL, &error_message);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "could not add messages.read: %s\n",
+                error_message ? error_message : sqlite3_errmsg(db));
+        sqlite3_free(error_message);
+        return -1;
+    }
+    return 0;
+}
+
 static int initialize_database(void)
 {
     static const char *schema =
@@ -618,6 +858,8 @@ static int initialize_database(void)
         " sender TEXT NOT NULL REFERENCES users(username),"
         " recipient TEXT NOT NULL REFERENCES users(username),"
         " encrypted_record TEXT NOT NULL,"
+        " read INTEGER NOT NULL DEFAULT 0"
+        "  CHECK (read IN (0, 1)),"
         " sent_at INTEGER NOT NULL"
         "  DEFAULT (CAST(strftime('%s','now') AS INTEGER))"
         ");"
@@ -637,6 +879,13 @@ static int initialize_database(void)
         sqlite3_free(error_message);
         if (sqlite3_close(db) != SQLITE_OK)
             fprintf(stderr, "could not close %s after initialization failure\n",
+                    DATABASE_PATH);
+        return -1;
+    }
+
+    if (ensure_messages_read_column(db) != 0) {
+        if (sqlite3_close(db) != SQLITE_OK)
+            fprintf(stderr, "could not close %s after migration failure\n",
                     DATABASE_PATH);
         return -1;
     }
