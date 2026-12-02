@@ -265,12 +265,13 @@ static int insert_message(sqlite3 *db, const char *sender,
 
 /* Returns 1 if found, 0 if absent, or -1 on a database error. */
 static int load_recent_message(sqlite3 *db, const char *recipient,
-                               char sender[MAX_NAME], char record[MAX_MSG])
+                               char sender[MAX_NAME], char record[MAX_MSG],
+                               sqlite3_int64 *sent_at)
 {
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(
         db,
-        "SELECT id, sender, encrypted_record FROM messages"
+        "SELECT id, sender, encrypted_record, sent_at FROM messages"
         " WHERE recipient = ? ORDER BY sent_at DESC, id DESC LIMIT 1;",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -304,6 +305,7 @@ static int load_recent_message(sqlite3 *db, const char *recipient,
                     recipient);
             result = -1;
         } else {
+            *sent_at = sqlite3_column_int64(stmt, 3);
             memcpy(sender, stored_sender, (size_t)sender_len);
             sender[sender_len] = '\0';
             memcpy(record, stored_record, (size_t)record_len);
@@ -393,7 +395,7 @@ static int send_unread_messages(sqlite3 *db, int fd, const char *recipient)
     sqlite3_stmt *stmt = NULL;
     rc = sqlite3_prepare_v2(
         db,
-        "SELECT id, sender, encrypted_record FROM messages"
+        "SELECT id, sender, encrypted_record, sent_at FROM messages"
         " WHERE recipient = ? AND read = 0"
         " ORDER BY sent_at ASC, id ASC;",
         -1, &stmt, NULL);
@@ -409,9 +411,11 @@ static int send_unread_messages(sqlite3 *db, int fd, const char *recipient)
         sqlite3_int64 message_id = sqlite3_column_int64(stmt, 0);
         const unsigned char *sender = sqlite3_column_text(stmt, 1);
         const unsigned char *record = sqlite3_column_text(stmt, 2);
+        sqlite3_int64 sent_at = sqlite3_column_int64(stmt, 3);
         if (!sender || !record)
             continue;
-        snprintf(header, sizeof header, "MESSAGE %s %s\n", sender, record);
+        snprintf(header, sizeof header, "MESSAGE %s %lld %s\n", sender,
+                 (long long)sent_at, record);
         send_str(fd, header);
         if (mark_message_read(db, message_id) != 0) {
             sqlite3_finalize(stmt);
@@ -430,6 +434,7 @@ static int send_last_messages(sqlite3 *db, int fd, const char *recipient,
 {
     typedef struct {
         sqlite3_int64 id;
+        sqlite3_int64 sent_at;
         char sender[MAX_NAME];
         char record[MAX_MSG];
     } message_row;
@@ -438,7 +443,7 @@ static int send_last_messages(sqlite3 *db, int fd, const char *recipient,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(
         db,
-        "SELECT id, sender, encrypted_record FROM messages"
+        "SELECT id, sender, encrypted_record, sent_at FROM messages"
         " WHERE recipient = ? ORDER BY sent_at DESC, id DESC LIMIT ?;",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK)
@@ -464,6 +469,7 @@ static int send_last_messages(sqlite3 *db, int fd, const char *recipient,
             return -1;
         }
         rows[count].id = sqlite3_column_int64(stmt, 0);
+        rows[count].sent_at = sqlite3_column_int64(stmt, 3);
         memcpy(rows[count].sender, sender, (size_t)sender_len);
         rows[count].sender[sender_len] = '\0';
         memcpy(rows[count].record, record, (size_t)record_len);
@@ -481,8 +487,8 @@ static int send_last_messages(sqlite3 *db, int fd, const char *recipient,
     snprintf(header, sizeof header, "MESSAGES %d\n", count);
     send_str(fd, header);
     for (int i = count - 1; i >= 0; i--) {
-        snprintf(header, sizeof header, "MESSAGE %s %s\n",
-                 rows[i].sender, rows[i].record);
+        snprintf(header, sizeof header, "MESSAGE %s %lld %s\n",
+                 rows[i].sender, (long long)rows[i].sent_at, rows[i].record);
         send_str(fd, header);
 
         sqlite3_stmt *read_stmt = NULL;
@@ -591,14 +597,16 @@ static void handle_session_line(sqlite3 *db, int fd, const char *username,
     if (strcmp(cmd, "recentmessage") == 0) {
         char sender[MAX_NAME];
         char record[MAX_MSG];
-        int found = load_recent_message(db, username, sender, record);
+        sqlite3_int64 sent_at;
+        int found = load_recent_message(db, username, sender, record, &sent_at);
         if (found < 0) {
             send_str(fd, "ERROR server error\n");
         } else if (found == 0) {
             snprintf(reply, sizeof reply, "NO MESSAGES\n");
             send_str(fd, reply);
         } else {
-            snprintf(reply, sizeof reply, "MESSAGE %s %s\n", sender, record);
+            snprintf(reply, sizeof reply, "MESSAGE %s %lld %s\n", sender,
+                     (long long)sent_at, record);
             send_str(fd, reply);
         }
         return;

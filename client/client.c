@@ -14,8 +14,10 @@
  */
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -316,10 +318,27 @@ static int fetch_public_key(int fd, const char *username,
     return 0;
 }
 
+static int format_message_time(const char *timestamp, char out[32])
+{
+    char *end = NULL;
+    errno = 0;
+    long long seconds = strtoll(timestamp, &end, 10);
+    if (timestamp[0] == '\0' || errno == ERANGE || !end || *end != '\0')
+        return -1;
+
+    time_t sent_at = (time_t)seconds;
+    struct tm local_time;
+    if (!localtime_r(&sent_at, &local_time) ||
+        strftime(out, 32, "%Y-%m-%d %H:%M:%S", &local_time) == 0)
+        return -1;
+    return 0;
+}
+
 /* Send one command on the logged-in connection and print the reply line.
  * Processes messages before send() ( i.e. encryption)*/
 static int decrypt_message(int fd, const char *username, EVP_PKEY *my_priv,
-                           const char *sender, const char *record)
+                           const char *sender, const char *timestamp,
+                           const char *record)
 {
     uint8_t sender_raw[CRYPTO_PUBKEY_LEN], nonce[CRYPTO_NONCE_LEN];
     uint8_t tag[CRYPTO_TAG_LEN], ciphertext[MAX_LINE], plaintext[MAX_LINE];
@@ -365,7 +384,15 @@ static int decrypt_message(int fd, const char *username, EVP_PKEY *my_priv,
         return -1;
     }
     plaintext[ciphertext_len] = '\0';
-    printf("%s: %s\n", sender, plaintext);
+    char readable_time[32];
+    if (format_message_time(timestamp, readable_time) != 0) {
+        fprintf(stderr, "Invalid message timestamp\n");
+        crypto_wipe(key, sizeof key);
+        crypto_wipe(plaintext, sizeof plaintext);
+        EVP_PKEY_free(sender_pub);
+        return -1;
+    }
+    printf("[%s] %s: %s\n", readable_time, sender, plaintext);
     crypto_wipe(key, sizeof key);
     crypto_wipe(plaintext, sizeof plaintext);
     EVP_PKEY_free(sender_pub);
@@ -441,10 +468,13 @@ static int session_request(int fd, const char *username, EVP_PKEY *my_priv,
     if (strcmp(cmd, "recentmessage") == 0 &&
         strncmp(reply, "MESSAGE ", 8) == 0) {
         char *sender = reply + 8;
-        char *record = strchr(sender, ' ');
+        char *timestamp = strchr(sender, ' ');
+        if (!timestamp) { fprintf(stderr, "Malformed message record\n"); return 0; }
+        *timestamp++ = '\0';
+        char *record = strchr(timestamp, ' ');
         if (!record) { fprintf(stderr, "Malformed message record\n"); return 0; }
         *record++ = '\0';
-        decrypt_message(fd, username, my_priv, sender, record);
+        decrypt_message(fd, username, my_priv, sender, timestamp, record);
         return 0;
     }
     if ((strcmp(cmd, "unreadmessages") == 0 ||
@@ -476,14 +506,21 @@ static int session_request(int fd, const char *username, EVP_PKEY *my_priv,
         }
         for (long i = 0; i < count; i++) {
             char *sender = messages[i] + 8;
-            char *record = strchr(sender, ' ');
+            char *timestamp = strchr(sender, ' ');
+            if (!timestamp) {
+                free(messages);
+                fprintf(stderr, "Malformed message response\n");
+                return 0;
+            }
+            *timestamp++ = '\0';
+            char *record = strchr(timestamp, ' ');
             if (!record) {
                 free(messages);
                 fprintf(stderr, "Malformed message response\n");
                 return 0;
             }
             *record++ = '\0';
-            decrypt_message(fd, username, my_priv, sender, record);
+            decrypt_message(fd, username, my_priv, sender, timestamp, record);
         }
         free(messages);
         if (count == 0)
