@@ -372,7 +372,7 @@ static int decrypt_message(int fd, const char *username, EVP_PKEY *my_priv,
 
     EVP_PKEY *sender_pub = crypto_pubkey_import(sender_raw);
     uint8_t key[CRYPTO_KEY_LEN] = {0};
-    char aad[MAX_USERNAME * 2 + 2];
+    char aad[MAX_USERNAME_LENGTH * 2 + 2];
     int aad_len = snprintf(aad, sizeof aad, "%s|%s", sender, username);
     if (!sender_pub || aad_len < 0 || (size_t)aad_len >= sizeof aad ||
         crypto_derive_key(my_priv, sender_pub, username, sender, key) != 0 ||
@@ -424,7 +424,7 @@ static int session_request(int fd, const char *username, EVP_PKEY *my_priv,
         uint8_t key[CRYPTO_KEY_LEN] = {0};
         uint8_t nonce[CRYPTO_NONCE_LEN], tag[CRYPTO_TAG_LEN];
         uint8_t ciphertext[MAX_LINE];
-        char aad[MAX_USERNAME * 2 + 2];
+        char aad[MAX_USERNAME_LENGTH * 2 + 2];
         int aad_len = snprintf(aad, sizeof aad, "%s|%s", username, recipient);
         int message_len = (int)strlen(message);
         if (!peer_pub || aad_len < 0 || (size_t)aad_len >= sizeof aad ||
@@ -550,8 +550,8 @@ int main(int argc, char *argv[])
     int choice;
     int session_fd = -1;   // logged-in connection, used for every command 
     EVP_PKEY *session_key = NULL;
-    char session_username[MAX_USERNAME] = {0};
-    char username[64];
+    char session_username[MAX_USERNAME_LENGTH] = {0};
+    char username[MAX_USERNAME_LENGTH];
     if (strcmp(choice_input, "1") == 0) {
         choice = 1;
     } else if (strcmp(choice_input, "2") == 0) {
