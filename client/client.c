@@ -27,39 +27,39 @@
 #define DEFAULT_HOST "127.0.0.1"
 #define DEFAULT_PORT 5555
 #define MAX_LINE     1024
-#define MAX_USERNAME 31
+#define MAX_USERNAME_LENGTH 31
 
 static int connect_to_server(const char *host, int port)
 {
     char service[16];
     snprintf(service, sizeof service, "%d", port);
-    struct addrinfo hints = {0};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo address_hints = {0};
+    address_hints.ai_family = AF_UNSPEC;
+    address_hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *addresses = NULL;
-    int rc = getaddrinfo(host, service, &hints, &addresses);
-    if (rc != 0) {
+    int lookup_result = getaddrinfo(host, service, &address_hints, &addresses);
+    if (lookup_result != 0) {
         fprintf(stderr, "could not resolve server %s: %s\n",
-                host, gai_strerror(rc));
+                host, gai_strerror(lookup_result));
         return -1;
     }
 
-    int fd = -1;
+    int socket_fd = -1;
     for (struct addrinfo *address = addresses; address;
          address = address->ai_next) {
-        fd = socket(address->ai_family, address->ai_socktype,
-                    address->ai_protocol);
-        if (fd < 0)
+        socket_fd = socket(address->ai_family, address->ai_socktype,
+                           address->ai_protocol);
+        if (socket_fd < 0)
             continue;
-        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0)
+        if (connect(socket_fd, address->ai_addr, address->ai_addrlen) == 0)
             break;
-        close(fd);
-        fd = -1;
+        close(socket_fd);
+        socket_fd = -1;
     }
     freeaddrinfo(addresses);
-    if (fd < 0)
+    if (socket_fd < 0)
         perror("connect");
-    return fd;
+    return socket_fd;
 }
 
 /* One-shot request on its own connection (used only for registration, which
@@ -138,7 +138,7 @@ static int valid_username(const char *username)
         return 0;
 
     size_t len = strlen(username);
-    if (len == 0 || len > MAX_USERNAME)
+    if (len == 0 || len > MAX_USERNAME_LENGTH)
         return 0;
 
     for (size_t i = 0; i < len; i++) {
@@ -180,7 +180,7 @@ int create_user(const char *host, int port, const char *username, const char *pa
 {
     if (!valid_username(username)) {
         fprintf(stderr, "Username must be 1-%d characters: letters, digits, _ or -\n",
-                MAX_USERNAME);
+                MAX_USERNAME_LENGTH);
         return -1;
     }
     if (passphrase == NULL || passphrase[0] == '\0') {
